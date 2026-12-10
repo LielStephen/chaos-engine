@@ -3,125 +3,106 @@ name: Sanity CI
 on:
   push:
   pull_request:
-    types: [opened]
 
 env:
-  DOCKER_REPOSITORY: "docker.pkg.github.com"
-  ORGANIZATION: "thalesgroup"
-  CHAOS_ENGINE_REPO: "chaos-engine"
-  CHAOS_ENGINE_IMAGE_NAME: "chaos-engine"
-
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   version:
-    runs-on: [ubuntu-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Generate Version
-        run: echo "$GITHUB_SHA" | cut -c1-8  > version
+        run: echo "$GITHUB_SHA" | cut -c1-8 > version
       - name: Upload Version
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v4
         with:
           name: variables
-          path: "version"
+          path: version
 
   build:
     runs-on: ubuntu-latest
     needs: version
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
       - name: Set up JDK 11
-        uses: actions/setup-java@v1
+        uses: actions/setup-java@v4
         with:
-          java-version: 11.0.x
+          distribution: temurin
+          java-version: '11'
+          cache: maven
       - name: Run build
-        run: mvn --batch-mode install
+        run: |
+          if [ -z "${SONAR_TOKEN:-}" ]; then
+            unset SONAR_TOKEN
+          fi
+          mvn --batch-mode install
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Gather build artifacts
-        run: mkdir artifacts; cp -r --parents $(find . | grep target) artifacts
+        run: mkdir -p artifacts && cp -r --parents $(find . -name target -type d) artifacts
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v4
         with:
           name: build
-          path: "artifacts"
+          path: artifacts
 
   av_scan:
-    runs-on: [ubuntu-latest]
+    runs-on: ubuntu-latest
     needs: build
-    container: 
+    container:
       image: thalesgroup/clamav4pipeline:latest
-      
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
       - name: Download build artifact
-        uses: actions/download-artifact@v1
+        uses: actions/download-artifact@v4
         with:
           name: build
+          path: artifacts
       - name: AV Scan
         run: scan.sh -d . -l av.log
       - run: chmod a+r av.log
       - name: Upload AV scan artefacts
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v4
         with:
           name: av_scan
-          path: "av.log"
+          path: av.log
 
   hadolint:
-    runs-on: [ubuntu-latest]
+    runs-on: ubuntu-latest
     container:
       image: hadolint/hadolint:latest-debian
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
       - name: Hadolint Scan
         run: hadolint Dockerfile
 
   documentation:
-    runs-on: [ubuntu-latest]
+    runs-on: ubuntu-latest
     needs: version
-    container:
-      image: python:3-alpine
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
       - name: Download build artifact
-        uses: actions/download-artifact@v1
+        uses: actions/download-artifact@v4
         with:
           name: variables
+          path: variables
       - name: Extract Version
         run: mv variables/version version
       - name: Prepare Build Environment
-        run: ./ci/docs/mkdocs_pre_build.sh
+        run: bash ./ci/docs/mkdocs_pre_build.sh
       - name: Build Documentation
-        run: ./ci/docs/mkdocs_build.sh public documentation
+        run: bash ./ci/docs/mkdocs_build.sh public documentation
       - name: Upload Documentation
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v4
         with:
           name: documentation
-          path: "documentation"
-
-  #  docker_build:
-  #    runs-on: [ubuntu-latest]
-  #    needs: version
-  #    steps:
-  #      - uses: actions/checkout@v1
-  #      - name: Download Variables
-  #        uses: actions/download-artifact@v1
-  #        with:
-  #          name: variables
-  #      - name: Extract Version
-  #        run: mv variables/version version
-  #      - name: Initialize version variable
-  #        run: echo "VERSION=$(cat version)" >> $GITHUB_ENV
-  #      - name: Build and push to registry
-  #        uses: elgohr/Publish-Docker-Github-Action@v5
-  #        with:
-  #          name: ${{ env.ORGANIZATION }}/${{ env.CHAOS_ENGINE_REPO }}/${{ env.CHAOS_ENGINE_IMAGE_NAME }}
-  #          username: ${{ secrets.DOCKER_USERNAME }}
-  #          password: ${{ secrets.DOCKER_PASSWORD }}
-  #          tags: ${{ env.VERSION }}
-  #          registry: docker.pkg.github.com
+          path: documentation
 
   build-and-push-image:
     runs-on: ubuntu-latest
@@ -129,22 +110,29 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.image-ref.outputs.image }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Download Variables
-        uses: actions/download-artifact@v1
+        uses: actions/download-artifact@v4
         with:
           name: variables
+          path: variables
       - name: Extract Version
         run: mv variables/version version
       - name: Initialize version variable
-        run: echo "VERSION=$(cat version)" >> $GITHUB_ENV
+        run: echo "VERSION=$(cat version)" >> "$GITHUB_ENV"
 
       - name: Log in to the Container registry
-        uses: docker/login-action@f054a8b539a109f9f41c372932f1ae047eff08c9
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -152,54 +140,70 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@98669ae865ea3cffbcbaa878cf57c20bbf1c6c38
+        uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@ad44023a93711e3deb337508980b4b5e9bcdc5dc
+        uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: |
+            BUILD_VERSION=${{ github.ref_type == 'tag' && github.ref_name || env.VERSION }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max' || '' }}
+
+      - name: Export primary image reference
+        id: image-ref
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+        run: echo "image=$(printf '%s\n' "$META_TAGS" | head -n 1)" >> "$GITHUB_OUTPUT"
 
   zap_scan:
-    runs-on: [ubuntu-latest]
+    runs-on: ubuntu-latest
     needs: build-and-push-image
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: read
     steps:
-      - uses: actions/checkout@v1
-      - name: Download Variables
-        uses: actions/download-artifact@v1
+      - uses: actions/checkout@v4
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
         with:
-          name: variables
-      - name: Extract Version
-        run: mv variables/version version
-      - name: Initialize version variable
-        run: echo "VERSION=$(cat version)" >> $GITHUB_ENV
-      - name: Docker login
-        run: docker login $DOCKER_REPOSITORY -u ${{ secrets.DOCKER_USERNAME }} -p ${{ secrets.DOCKER_PASSWORD }}
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Pull Chaos Engine Docker image
-        run: docker pull "$DOCKER_REPOSITORY/$ORGANIZATION/$CHAOS_ENGINE_REPO/$CHAOS_ENGINE_IMAGE_NAME:$VERSION"
+        run: docker pull "${{ needs.build-and-push-image.outputs.image }}"
       - name: Pull ZAP proxy image
-        run: docker pull "owasp/zap2docker-weekly"
+        run: docker pull "ghcr.io/zaproxy/zaproxy:weekly"
       - name: Create a network
         run: docker network create chaos-engine-network
       - name: Run Chaos Engine
         env:
           CHAOS_SECURITY_ENABLED: "false"
-        run: docker run --rm --name chaos-engine --network chaos-engine-network -e CHAOS_SECURITY_ENABLED -d "$DOCKER_REPOSITORY/$ORGANIZATION/$CHAOS_ENGINE_REPO/$CHAOS_ENGINE_IMAGE_NAME:$VERSION"
+        run: docker run --rm --name chaos-engine --network chaos-engine-network -e CHAOS_SECURITY_ENABLED -d "${{ needs.build-and-push-image.outputs.image }}"
       - name: Create report directory
-        run: mkdir report; chmod 777 report
+        run: mkdir -p report && chmod 777 report
       - name: Run Scan
         env:
           CHAOS_ENGINE_OPEN_API_URL: "http://chaos-engine:8080/v3/api-docs"
           CHAOS_ENGINE_STARTUP_TIMEOUT: "180"
           ZAP_WORK_DIR: "/zap/wrk/"
           ZAP_REPORT_FILE: "zap_report.html"
-        run: docker run --rm --name zap --network chaos-engine-network -v $(pwd):/script -v $(pwd)/report:/report:rw -e CHAOS_ENGINE_OPEN_API_URL -e CHAOS_ENGINE_STARTUP_TIMEOUT -e ZAP_WORK_DIR -e ZAP_REPORT_FILE owasp/zap2docker-weekly bash -x /script/ci/dast/zap/zap_scan.sh
+        run: docker run --rm --name zap --network chaos-engine-network -v "$(pwd):/script" -v "$(pwd)/report:/report:rw" -e CHAOS_ENGINE_OPEN_API_URL -e CHAOS_ENGINE_STARTUP_TIMEOUT -e ZAP_WORK_DIR -e ZAP_REPORT_FILE ghcr.io/zaproxy/zaproxy:weekly bash -x /script/ci/dast/zap/zap_scan.sh
       - name: Upload ZAP report
-        uses: actions/upload-artifact@v1
+        uses: actions/upload-artifact@v4
         with:
           name: zap-report
-          path: "./report/zap_report.html"
+          path: ./report/zap_report.html
