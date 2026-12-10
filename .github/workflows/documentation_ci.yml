@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: [ubuntu-latest]
+    permissions:
+      contents: write
     container:
       image: python:latest
     steps:
@@ -16,12 +18,13 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN || github.token }}
           persist-credentials: 'true'
       - name: Initialize git
-        run: git fetch
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch
       - name: Initialize version variable
         run: echo "$(date +%F-%T)" > version
       - name: Prepare build environment
         run: bash ./ci/docs/mkdocs_pre_build.sh
       - name: Publish
-        run:  cd docs; mkdocs gh-deploy -v
-
-
+        if: github.repository == 'ThalesGroup/chaos-engine'
+        run: cd docs; mkdocs gh-deploy -v
